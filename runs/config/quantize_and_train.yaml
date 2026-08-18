@@ -1,0 +1,198 @@
+cuda_visible_devices: ${oc.env:CUDA_VISIBLE_DEVICES,0}
+random_state: 17
+
+# === CONFIG COMPOSITION / RESOLUTION ORDER ===
+# Single ownership, no duplication:
+#   * THIS file (quantize_and_train.yaml) = the pipeline/experiment. Owns the data,
+#     split, quantization + collision solving, dataloader, the WHOLE trainer and
+#     callbacks (max_epochs, gradient_clip_val, early stopping, checkpointing),
+#     evaluation, logging, and `num_tokens_per_item` + derived `quantizer.num_codebooks`.
+#   * recipe/<model>.yaml = the GenRec model. It SELECTS the model config groups
+#     (model, seqrec_module, dataset_params) and sets their values + `model_tag`.
+#     A recipe is REQUIRED (it provides the model); GPTRec_SID is the default below.
+#
+# Hydra composes in defaults-list order: pipeline groups first, then `_self_` (this
+# file, so it overrides group defaults — e.g. `quantizer.num_codebooks` wins over the
+# faiss default), then `recipe` LAST (it pulls in the model groups after this file).
+# No key is defined in both files, so nothing is silently shadowed. ClearML logs the
+# fully resolved config.
+defaults:
+  - dataset: Beauty2014
+  - quantizer: faiss_rqkmeans
+  - _self_               # after the pipeline groups -> this file overrides their defaults
+  - recipe: GPTRec_SID   # LAST, required -> selects & configures the GenRec model
+
+# Number of SID tokens per item that the GenRec model consumes (source of truth for
+# the SID token layout). Swept per experiment on the CLI (e.g. num_tokens_per_item=3,4).
+num_tokens_per_item: 4
+
+# The quantizer's real-codebook count is derived from the token layout and the
+# collision method: N tokens for zcr (last token overwritten, no append),
+# N-1 for appending solvers (the collision solver adds the last token).
+quantizer:
+  num_codebooks: ${quantizer_num_codebooks:${num_tokens_per_item},${quantization.collision_solver}}
+
+split_name: gts_q09_val_by_time
+
+optimize_metric: val_NDCG@10
+
+item_id_offset:
+
+dataloader:
+  batch_size: 512
+  test_batch_size: 1024
+  num_workers: 8
+  validation_size: 20000
+
+calc_val_metrics: True
+calc_test_metrics: True
+
+evaluator:
+  metrics: ['NDCG', 'HitRate', 'Coverage', 'Surprisal']
+  top_k: [1, 10, 100]
+  polars_metrics: True
+
+retrain_with_validation: False # not implemented
+save_val_predictions: False # save per-user validation recommendations as an artifact
+save_test_predictions: False # save per-user test recommendations as an artifact
+
+# === PERFORMANCE ===
+compile: True
+
+# === CHECKPOINTS ===
+checkpoint_dir: ${oc.env:CHECKPOINT_DIR, ${hydra:runtime.cwd}/checkpoints}
+
+# === CALLBACKS AND TRAINER ===
+device_stats_monitor:
+  _target_: pytorch_lightning.callbacks.DeviceStatsMonitor
+
+early_stopping:
+  _target_: pytorch_lightning.callbacks.EarlyStopping
+  monitor: val_ndcg
+  patience: 20
+  mode: max
+
+learning_rate_monitor:
+  _target_: pytorch_lightning.callbacks.LearningRateMonitor
+
+model_checkpoint:
+  _target_: pytorch_lightning.callbacks.ModelCheckpoint
+  monitor: ${early_stopping.monitor}
+  mode: ${early_stopping.mode}
+  save_top_k: 1
+  save_weights_only: true
+
+model_summary:
+  _target_: pytorch_lightning.callbacks.ModelSummary
+  max_depth: 4
+
+tqdm_progress_bar:
+  _target_: pytorch_lightning.callbacks.TQDMProgressBar
+  refresh_rate: 10
+
+log_grad_norm:
+  _target_: src.callbacks.LogGradNormCallback
+  log_every_n_steps: 30
+  norm_type: 2.0
+  log_per_layer: False
+  include_patterns: [] # e.g. ['weight', 'attn']
+  exclude_patterns: ['bias'] # e.g. ['bias']
+
+log_ln_gain:
+  _target_: src.callbacks.LogLayerNormGainCallback
+  log_every_n_steps: 30
+  norm_type: 2.0
+  log_per_layer: True
+
+callbacks:
+    - ${early_stopping}
+    - ${learning_rate_monitor}
+    - ${model_summary}
+    - ${tqdm_progress_bar}
+    - ${log_grad_norm}
+    - ${log_ln_gain}
+
+trainer:
+  _target_: pytorch_lightning.Trainer
+  accelerator: gpu
+  devices: [0]
+  precision: bf16-mixed
+  max_epochs: 300
+  gradient_clip_val: 0.5
+
+
+# === QUANTIZATION ===
+quantization:
+  embs_name: all-MiniLM-L6-v2
+
+  base_path: ${oc.env:SEQ_REC_DATA_PATH}/split/${dataset.name}/${split_name}
+  embs_path: ${quantization.base_path}/embs/${quantization.embs_name}
+  # Path to the meta-table holding ground-truth categories (used only when
+  # ``dataset.categories_column`` is set — otherwise category metrics are skipped).
+  meta_path: ${oc.env:SEQ_REC_DATA_PATH}/preprocessed/${dataset.name}/${dataset.name}_meta.parquet
+
+  collision_codebook_size: ${quantizer.codebook_size}
+  # Collision solver: 'random' | 'sequential' | 'ingroup_pop' | 'global_pop' | 'global_pop_opt' | 'residual' | 'zcr'.
+  # 'random'         samples unique final codes independently per collided prefix.
+  # 'sequential'     assigns codes 0, 1, 2, ... in iteration order.
+  # 'ingroup_pop'    ranks colliding items inside a prefix by their train-data popularity
+  #                  (loaded from ${quantization.base_path}/train.parquet) and uses the rank as the final code.
+  # 'global_pop'     assigns each item a preferred final code from its global popularity rank bucket
+  #                  over the catalog (also loaded from ${quantization.base_path}/train.parquet), then repairs
+  #                  duplicate preferred codes within each prefix by taking the nearest free code (greedy).
+  # 'global_pop_opt' same global popularity buckets as 'global_pop', but repairs each prefix with the
+  #                  cost-optimal Hungarian assignment (linear_sum_assignment, min sum (z_i - b_i)^2).
+  # 'residual'       ranks colliding items by L2 distance to the reconstructed prefix centroid
+  #                  (quantizer.reconstruct(X)); closer items get smaller codes.
+  # 'zcr'            Zero-Collision Reassignment: balanced Hungarian assignment of colliding items
+  #                  to last-level centroids; overwrites the last code (no L+1 token).
+  collision_solver: random
+  # How to handle outlier prefixes whose collision count exceeds `collision_codebook_size`.
+  # Affects `random` and `global_pop`; `sequential`/`ingroup_pop`/`residual` always emit codes 0..K-1.
+  #   'global'     -> bump codebook size to max_collision_fact for all prefixes
+  #                   (random/global_pop then sample from the extended global pool).
+  #   'per_prefix' -> keep the original codebook size for normal prefixes; only outlier
+  #                   prefixes locally extend their pool to their own collision count.
+  extend_codebook: global
+  # Fallback selector, used only when `collision_solver` is unset:
+  # true -> 'random', false -> 'sequential'.
+  randomized_solver: true
+
+  crop_embeddings_to_num_items: true
+
+  evaluator:
+    log_to_console: true
+    log_to_experiment: true
+    compute_entropy: true
+    compute_distances: true
+    compute_normalized_distances: false
+    compute_knn_metrics: true
+    knn_kwargs:
+      k: [10, 100]
+      num_query_samples: 10000
+      metric: l2
+    compute_prefix_purity: true
+    compute_prefix_clustering: true
+    plot_figures: true
+
+# === LOGGING / EXPERIMENT TRACKER (pipeline-owned) ===
+# The run name combines pipeline fields (quantizer / tokens-per-item / codebook_size /
+# solver) with a model-arch fragment `${model_tag}` supplied by the selected recipe.
+task_postfix: ""
+# model_tag is supplied by the selected model recipe (every recipe must define it).
+experiment_tracker:
+  # _target_: src.trackers.ClearmlTracker
+  # project_name: collision_solvers_comparison/${dataset.name}
+  # task_name: >-
+  #   ${hydra:runtime.choices.quantizer}_nc${num_tokens_per_item}_k${quantizer.codebook_size}
+  #   ${model_tag}
+  #   solver_${quantization.collision_solver}_${quantization.extend_codebook} ${task_postfix}
+  # tags:
+  #   - ${hydra:runtime.choices.quantizer}
+  #   - ${dataset.name}
+  #   - ${quantization.collision_solver}
+
+  _target_: src.trackers.DiskTracker
+  root_dir: ${oc.env:SEQ_REC_DATA_PATH}/res
+  experiment_name: ${dataset.name}_${quantization.collision_solver}_${random_state}
+  
